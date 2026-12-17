@@ -833,8 +833,10 @@ class RegelingAfdrukken(unittest.TestCase):
         sync_api = SimpleNamespace(sync_playwright=lambda: contextlib.nullcontext(SimpleNamespace(chromium=chromium)))
         with mock.patch.dict(sys.modules, {"playwright": SimpleNamespace(), "playwright.sync_api": sync_api}), \
                 mock.patch.object(archief, "browserbestanden", return_value=[]), \
+                mock.patch.object(archief, "installeer_chromium", return_value=False) as installeer, \
                 self.assertLogs("rtr.archief", "WARNING") as logs:
             archief.print_pdfs([self.taak], None)
+        installeer.assert_called_once()
         self.assertFalse(os.path.exists(self.pad))
         uit = "\n".join(logs.output)
         self.assertIn("Geen Edge of Chrome gevonden", uit)
@@ -843,6 +845,55 @@ class RegelingAfdrukken(unittest.TestCase):
             self.assertIn(f"{naam} start niet via Playwright: BrowserType.launch", uit)
             self.assertIn(reden, uit)
         self.assertIn("--browser", logs.output[-1])
+
+    def playwright(self, startbaar):
+        """A stand-in for Playwright that starts only the browsers in *startbaar* (by channel, None: its own)."""
+        def launch(channel=None, executable_path=None):
+            if channel in startbaar:
+                return f"browser {channel}"
+            raise Exception(f"BrowserType.launch: {channel} start niet")
+
+        p = SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+        return mock.patch.dict(sys.modules, {"playwright": SimpleNamespace(), "playwright.sync_api": SimpleNamespace(
+            sync_playwright=lambda: contextlib.nullcontext(p))})
+
+    def test_eigen_chromium_geinstalleerd(self):
+        startbaar = set()
+
+        def installeer():
+            startbaar.add(None)  # from now on Playwright finds its own Chromium
+            return True
+
+        with self.playwright(startbaar), \
+                mock.patch.object(archief, "installeer_chromium", side_effect=installeer) as installeer_, \
+                mock.patch.object(archief, "print_met_playwright") as afdrukken, \
+                mock.patch.object(archief, "print_zelf") as zelf:
+            archief.print_pdfs([self.taak], None)
+        installeer_.assert_called_once()
+        afdrukken.assert_called_once_with("browser None", [self.taak])
+        zelf.assert_not_called()
+
+    def test_niet_installeren_als_een_browser_start(self):
+        for startbaar, browser in (({"msedge"}, None), ({None}, None), (set(), "C:/chromium/chrome.exe")):
+            with self.subTest(startbaar=startbaar, browser=browser), self.playwright(startbaar), \
+                    mock.patch.object(archief, "installeer_chromium") as installeer, \
+                    mock.patch.object(archief, "print_met_playwright"), \
+                    mock.patch.object(archief, "print_zelf"):
+                archief.print_pdfs([self.taak], browser)
+            installeer.assert_not_called()  # with --browser: that browser, nothing installed
+
+    def test_installeer_chromium(self):
+        uitslagen = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+        with mock.patch.object(archief.subprocess, "run", side_effect=uitslagen) as run, \
+                self.assertLogs("rtr.archief", "INFO"):
+            self.assertTrue(archief.installeer_chromium())
+        self.assertEqual([c.args[0][1:] for c in run.call_args_list],
+                         [["-m", "playwright", "install", "chromium-headless-shell"],
+                          ["-m", "playwright", "install", "chromium"]])
+        with mock.patch.object(archief.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)), \
+                self.assertLogs("rtr.archief", "WARNING") as logs:
+            self.assertFalse(archief.installeer_chromium())
+        self.assertIn("niet geïnstalleerd (exitcode 1", logs.output[-1])
 
     def test_zelf_afgedrukt(self):
         gezien = []
