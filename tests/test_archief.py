@@ -10,10 +10,13 @@ import json
 import logging
 import os
 import ssl
+import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import date
 from types import SimpleNamespace
 from unittest import mock
@@ -770,6 +773,90 @@ class BijlagenOpslaan(unittest.TestCase):
         archief.haal_met_url = lambda url, **_: (gml(WG + "WG_Oost/nld@2025-01-01;9"), url)
         with self.assertRaisesRegex(RuntimeError, "niet /join"):
             self.a.bijlagen()
+
+
+class RegelingAfdrukken(unittest.TestCase):
+    """The whole regeling as PDF: with Playwright, or else with Edge or Chrome itself."""
+
+    URL = "https://voorbeeld.nl/CVDR1/5"
+    PAGINA = ("<html><head><title>t</title><link href=\"/css/print.css\"></head><body>"
+              "<p>Geldend van <b>24-07-2025</b> t/m 03-11-2025</p><script>var x = '<p>';</script></body></html>")
+
+    def setUp(self):
+        self.map = tempfile.TemporaryDirectory()
+        self.addCleanup(self.map.cleanup)
+        self.pad = os.path.join(self.map.name, "Definitief", "r.pdf")
+        self.taak = (self.URL, date(2025, 7, 24), self.pad)
+
+    def draai(self, browsers, druk=None, pagina=PAGINA):
+        """print_pdfs without Playwright, with *browsers* on disk; *druk* stands in for subprocess.run."""
+        with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), \
+                mock.patch.object(archief, "browserbestanden", return_value=browsers), \
+                mock.patch.object(archief, "haal", return_value=pagina.encode()), \
+                mock.patch.object(archief.subprocess, "run", side_effect=druk or self.fail), \
+                self.assertLogs("rtr.archief", "INFO") as logs:
+            archief.print_pdfs([self.taak], None)
+        return "\n".join(logs.output)
+
+    def test_waarom_geen_browser(self):
+        redenen = {"msedge": "BrowserType.launch: Target page, context or browser has been closed\n"
+                             "Browser logs:\nRemote debugging has been disabled by policy",
+                   "chrome": "BrowserType.launch: Chromium distribution 'chrome' is not found",
+                   None: "BrowserType.launch: Executable doesn't exist"}
+
+        def launch(channel=None, **_):
+            raise Exception(redenen[channel])  # Playwright raises its own Error
+
+        chromium = SimpleNamespace(launch=launch)
+        sync_api = SimpleNamespace(sync_playwright=lambda: contextlib.nullcontext(SimpleNamespace(chromium=chromium)))
+        with mock.patch.dict(sys.modules, {"playwright": SimpleNamespace(), "playwright.sync_api": sync_api}), \
+                mock.patch.object(archief, "browserbestanden", return_value=[]), \
+                self.assertLogs("rtr.archief", "WARNING") as logs:
+            archief.print_pdfs([self.taak], None)
+        self.assertFalse(os.path.exists(self.pad))
+        uit = "\n".join(logs.output)
+        self.assertIn("Geen Edge of Chrome gevonden", uit)
+        for naam, reden in (("Edge", "disabled by policy"), ("Chrome", "is not found"),
+                            ("de Chromium van Playwright", "doesn't exist")):
+            self.assertIn(f"{naam} start niet via Playwright: BrowserType.launch", uit)
+            self.assertIn(reden, uit)
+        self.assertIn("--browser", logs.output[-1])
+
+    def test_zelf_afgedrukt(self):
+        gezien = []
+
+        def druk(opdracht, **_):
+            exe = opdracht[0]
+            gezien.append(exe)
+            if exe == "edge":  # this one is blocked; the next is tried
+                return subprocess.CompletedProcess(opdracht, 1, b"", b"[0101/1:ERROR] blocked by policy\n")
+            self.assertIn("--headless", opdracht)
+            self.assertIn("--no-pdf-header-footer", opdracht)
+            [doel] = [a.split("=", 1)[1] for a in opdracht if a.startswith("--print-to-pdf=")]
+            with open(urllib.request.url2pathname(urllib.parse.urlparse(opdracht[-1]).path), encoding="utf-8") as f:
+                bron = f.read()
+            self.assertIn(f'<head><base href="{self.URL}"><title>', bron)
+            self.assertIn("@page{size:A4;", bron)
+            self.assertIn(f"{self.URL} (afgedrukt ", bron)
+            self.assertIn('counter(page) " van " counter(pages)', bron)
+            self.assertLess(bron.index("@page"), bron.index("</head>"))
+            with open(doel, "wb") as f:
+                f.write(b"%PDF-1.4 proef")
+            return subprocess.CompletedProcess(opdracht, 0, b"", b"")
+
+        uit = self.draai(["edge", "chrome"], druk)
+        self.assertEqual(gezien, ["edge", "chrome"])
+        with open(self.pad, "rb") as f:
+            self.assertEqual(f.read(), b"%PDF-1.4 proef")
+        self.assertIn("Playwright: niet geïnstalleerd", uit)
+        self.assertIn("edge drukte https://voorbeeld.nl/CVDR1/5 niet af: exitcode 1: [0101/1:ERROR] blocked", uit)
+        self.assertIn("Regeling afgedrukt met chrome: r.pdf", uit)
+        self.assertEqual(os.listdir(os.path.dirname(self.pad)), ["r.pdf"])
+
+    def test_zelf_andere_toestand(self):
+        with self.assertRaisesRegex(RuntimeError, "toont niet 'Geldend van 24-07-2025'"):
+            self.draai(["chrome"], pagina=self.PAGINA.replace("24-07-2025", "04-11-2025"))
+        self.assertFalse(os.path.exists(self.pad))
 
 
 class AlleenInhoud(unittest.TestCase):

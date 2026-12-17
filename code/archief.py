@@ -49,13 +49,17 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import html
 import io
 import json
 import logging
 import os
+import pathlib
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.error
@@ -1322,52 +1326,178 @@ def verdwenen(historie: dict[str, Any]) -> list[dict[str, Any]]:
 def print_pdfs(taken: list[tuple[str, date, str]], browser: str | None) -> None:
     """Print each (url, expected Geldend-van date, pdf path) with Chromium/Edge.
 
-    Uses Playwright: with *browser* an explicit Chromium-family executable,
-    otherwise the installed Microsoft Edge or Google Chrome, otherwise
-    Playwright's own Chromium.
+    First with Playwright: with *browser* an explicit Chromium-family
+    executable, otherwise the installed Microsoft Edge or Google Chrome,
+    otherwise Playwright's own Chromium.  When Playwright is missing or starts
+    none of them, with Edge or Chrome itself (:func:`print_zelf`).
     """
+    redenen: list[tuple[str, str]] = []  # (browser, why Playwright did not start it)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        log.error("De hele regeling is niet afgedrukt: installeer eerst Playwright "
-                  "(pip install -r requirements-archief.txt)")
-        return
+        redenen.append(("Playwright", "niet geïnstalleerd (pip install -r requirements-archief.txt)"))
+    else:
+        with sync_playwright() as p:
+            pogingen = [("de browser van --browser", dict(executable_path=browser))] if browser else \
+                [("Edge", dict(channel="msedge")), ("Chrome", dict(channel="chrome")),
+                 ("de Chromium van Playwright", {})]
+            b = None
+            for naam, opties in pogingen:
+                try:
+                    b = p.chromium.launch(**opties)
+                    break
+                except Exception as exc:  # noqa: BLE001 - try the next browser
+                    # Playwright's message says why: not installed, or what the browser
+                    # wrote when it stopped (a policy, a timeout); its call log is long.
+                    redenen.append((naam, "\n".join(str(exc).strip().splitlines()[:12])))
+            if b is not None:
+                print_met_playwright(b, taken)
+                return
+    log.info("Afdrukken met Edge of Chrome zelf, niet via Playwright (%s)",
+             "; ".join(f"{naam}: {reden.splitlines()[0]}" for naam, reden in redenen))
+    print_zelf(taken, browser, redenen)
+
+
+def print_met_playwright(b: Any, taken: list[tuple[str, date, str]]) -> None:
+    """Print each toestand with the browser *b* that Playwright started, then close it."""
     vandaag = f"{date.today():%d-%m-%Y}"
-    with sync_playwright() as p:
-        pogingen = [dict(executable_path=browser)] if browser else \
-            [dict(channel="msedge"), dict(channel="chrome"), {}]
-        for opties in pogingen:
-            try:
-                b = p.chromium.launch(**opties)
-                break
-            except Exception as exc:  # noqa: BLE001 - try the next browser
-                log.debug("Browser %s niet beschikbaar: %s", opties, exc)
-        else:
-            log.error("Geen Chromium, Chrome of Edge gevonden om de regeling af te drukken")
-            return
-        for url, vanaf, pad in taken:
-            pagina = b.new_page()
-            pagina.goto(url, wait_until="load", timeout=600_000)
-            tekst = pagina.inner_text("body")
-            verwacht = f"Geldend van {vanaf:%d-%m-%Y}"
-            if verwacht not in tekst:
-                pagina.close()
-                raise RuntimeError(f"{url} toont niet '{verwacht}'; niets geschreven")
-            voet = (f'<div style="font-size:7pt;width:100%;margin:0 12mm;display:flex;'
-                    f'justify-content:space-between;color:#555">'
-                    f'<span>{url} (afgedrukt {vandaag})</span>'
-                    f'<span>Pagina <span class="pageNumber"></span> van '
-                    f'<span class="totalPages"></span></span></div>')
-            os.makedirs(os.path.dirname(pad), exist_ok=True)
-            pagina.pdf(path=pad + ".tmp", format="A4", print_background=True,
-                       display_header_footer=True, header_template="<span></span>",
-                       footer_template=voet,
-                       margin={"top": "15mm", "bottom": "18mm", "left": "12mm", "right": "12mm"})
+    for url, vanaf, pad in taken:
+        pagina = b.new_page()
+        pagina.goto(url, wait_until="load", timeout=600_000)
+        tekst = pagina.inner_text("body")
+        verwacht = f"Geldend van {vanaf:%d-%m-%Y}"
+        if verwacht not in tekst:
             pagina.close()
-            os.replace(pad + ".tmp", pad)
-            log.info("Regeling afgedrukt: %s (%.1f MB)", os.path.basename(pad),
-                     os.path.getsize(pad) / 1e6)
-        b.close()
+            raise RuntimeError(f"{url} toont niet '{verwacht}'; niets geschreven")
+        voet = (f'<div style="font-size:7pt;width:100%;margin:0 12mm;display:flex;'
+                f'justify-content:space-between;color:#555">'
+                f'<span>{url} (afgedrukt {vandaag})</span>'
+                f'<span>Pagina <span class="pageNumber"></span> van '
+                f'<span class="totalPages"></span></span></div>')
+        os.makedirs(os.path.dirname(pad), exist_ok=True)
+        pagina.pdf(path=pad + ".tmp", format="A4", print_background=True,
+                   display_header_footer=True, header_template="<span></span>",
+                   footer_template=voet,
+                   margin={"top": "15mm", "bottom": "18mm", "left": "12mm", "right": "12mm"})
+        pagina.close()
+        os.replace(pad + ".tmp", pad)
+        log.info("Regeling afgedrukt: %s (%.1f MB)", os.path.basename(pad),
+                 os.path.getsize(pad) / 1e6)
+    b.close()
+
+
+def print_zelf(taken: list[tuple[str, date, str]], browser: str | None,
+               redenen: list[tuple[str, str]]) -> None:
+    """Print each toestand with Edge or Chrome itself, without Playwright.
+
+    Playwright drives the browser through remote debugging, which a policy or
+    a virus scanner can block; the browser's own ``--print-to-pdf`` needs none.
+    That has no options for paper or footer, so the page is fetched here (and
+    its "Geldend van" checked), given a <base> to the site and an @page rule
+    for A4 with the footer Playwright prints, and printed from a file.  Only
+    the small icons after outward links are missing.  *redenen* says why
+    Playwright started no browser; it is logged when this fails too.
+    """
+    browsers = browserbestanden(browser)
+    if not browsers:
+        log.warning("Geen Edge of Chrome gevonden om zonder Playwright af te drukken")
+    vandaag = f"{date.today():%d-%m-%Y}"
+    for url, vanaf, pad in taken:
+        if not browsers:
+            break
+        pagina = haal(url).decode("utf-8", "replace")
+        verwacht = f"Geldend van {vanaf:%d-%m-%Y}"
+        if verwacht not in zichtbare_tekst(pagina):
+            raise RuntimeError(f"{url} toont niet '{verwacht}'; niets geschreven")
+        bron = met_afdrukopmaak(pagina, url, f"{url} (afgedrukt {vandaag})")
+        while browsers:
+            fout = druk_af(browsers[0], bron, pad)
+            if fout is None:
+                log.info("Regeling afgedrukt met %s: %s (%.1f MB)", os.path.basename(browsers[0]),
+                         os.path.basename(pad), os.path.getsize(pad) / 1e6)
+                break
+            log.warning("%s drukte %s niet af: %s", browsers[0], url, fout)
+            browsers.pop(0)
+    if browsers:
+        return
+    for naam, reden in redenen:
+        log.warning("%s start niet via Playwright: %s", naam, reden)
+    log.error("De hele regeling is niet afgedrukt: geen browser wilde starten of afdrukken (zie "
+              "hierboven waarom). Geef met --browser het pad naar een Chromium, Chrome of Edge, of "
+              "installeer de Chromium van Playwright: "
+              "python -m playwright install chromium-headless-shell")
+
+
+def browserbestanden(browser: str | None) -> list[str]:
+    """Edge and Chrome on this machine, or *browser*: for printing without Playwright."""
+    if browser:
+        return [browser]
+    if sys.platform == "win32":
+        mappen = [os.environ.get(v) for v in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA")]
+        kandidaten = [os.path.join(m, *deel)
+                      for deel in (("Microsoft", "Edge", "Application", "msedge.exe"),
+                                   ("Google", "Chrome", "Application", "chrome.exe"))
+                      for m in mappen if m]
+    else:
+        kandidaten = [shutil.which(n) for n in
+                      ("microsoft-edge", "google-chrome", "chromium", "chromium-browser")]
+    return list(dict.fromkeys(k for k in kandidaten if k and os.path.isfile(k)))
+
+
+def zichtbare_tekst(pagina: str) -> str:
+    """The text of an HTML page: no tags, scripts or styles, whitespace collapsed."""
+    zonder = re.sub(r"<(script|style)\b.*?</\1\s*>", " ", pagina, flags=re.S | re.I)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", zonder)).split())
+
+
+def met_afdrukopmaak(pagina: str, url: str, voet: str) -> str:
+    """*pagina* from *url*, to print from a file: a <base> to the site, A4, *voet* and page numbers.
+
+    Paper, margins and footer as :func:`print_met_playwright` prints them, as an
+    @page rule with margin boxes.
+    """
+    kop = re.search(r"<head\b[^>]*>", pagina, re.I)
+    eind = re.search(r"</head\s*>", pagina, re.I)
+    if not kop or not eind or eind.start() < kop.end():
+        raise RuntimeError(f"{url}: geen <head> in de pagina; niets geschreven")
+    letter = "font:7pt sans-serif;color:#555"
+    tekst = voet.replace("\\", "\\\\").replace('"', '\\"')
+    opmaak = ("<style>@page{size:A4;margin:15mm 12mm 18mm 12mm;"
+              f'@bottom-left{{content:"{tekst}";{letter}}}'
+              f'@bottom-right{{content:"Pagina " counter(page) " van " counter(pages);{letter}}}}}'
+              "</style>")
+    return (pagina[:kop.end()] + f'<base href="{html.escape(url)}">'
+            + pagina[kop.end():eind.start()] + opmaak + pagina[eind.start():])
+
+
+def druk_af(exe: str, bron: str, pad: str) -> str | None:
+    """Print the HTML *bron* to *pad* with the browser *exe*: None, or why not.
+
+    The browser gets an empty profile of its own.  ``--disable-web-security``
+    lets the page, opened from a file, use the site's fonts.
+    """
+    tijdelijk = tempfile.mkdtemp(prefix="regeling-")
+    try:
+        pagina, pdf = os.path.join(tijdelijk, "regeling.html"), os.path.join(tijdelijk, "regeling.pdf")
+        with open(pagina, "w", encoding="utf-8") as f:
+            f.write(bron)
+        opdracht = [exe, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                    f"--user-data-dir={os.path.join(tijdelijk, 'profiel')}", "--disable-web-security",
+                    "--no-pdf-header-footer", "--print-to-pdf-no-header",  # its name since and before 2023
+                    f"--print-to-pdf={pdf}", pathlib.Path(pagina).as_uri()]
+        try:
+            uit = subprocess.run(opdracht, capture_output=True, timeout=1800)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+        if not Archief._is_pdf(pdf):
+            regels = uit.stderr.decode("utf-8", "replace").strip().splitlines()
+            return f"exitcode {uit.returncode}" + (": " + " | ".join(regels[-5:]) if regels else "")
+        os.makedirs(os.path.dirname(pad), exist_ok=True)
+        shutil.copyfile(pdf, pad + ".tmp")
+        os.replace(pad + ".tmp", pad)
+        return None
+    finally:
+        shutil.rmtree(tijdelijk, ignore_errors=True)
 
 
 # ── command line ─────────────────────────────────────────────────────
