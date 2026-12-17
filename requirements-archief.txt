@@ -1,1 +1,4 @@
+# Playwright prints the whole regeling as PDF. The browser is no pip package:
+# when Edge and Chrome do not start, code/archief.py installs Playwright's own
+# Chromium once (python -m playwright install chromium-headless-shell).
 playwright

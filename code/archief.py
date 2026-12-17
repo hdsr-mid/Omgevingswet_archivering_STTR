@@ -1328,8 +1328,9 @@ def print_pdfs(taken: list[tuple[str, date, str]], browser: str | None) -> None:
 
     First with Playwright: with *browser* an explicit Chromium-family
     executable, otherwise the installed Microsoft Edge or Google Chrome,
-    otherwise Playwright's own Chromium.  When Playwright is missing or starts
-    none of them, with Edge or Chrome itself (:func:`print_zelf`).
+    otherwise Playwright's own Chromium, which is installed when none of them
+    starts (:func:`installeer_chromium`).  When Playwright is missing or still
+    starts no browser, with Edge or Chrome itself (:func:`print_zelf`).
     """
     redenen: list[tuple[str, str]] = []  # (browser, why Playwright did not start it)
     try:
@@ -1338,24 +1339,54 @@ def print_pdfs(taken: list[tuple[str, date, str]], browser: str | None) -> None:
         redenen.append(("Playwright", "niet geïnstalleerd (pip install -r requirements-archief.txt)"))
     else:
         with sync_playwright() as p:
+            eigen = [("de Chromium van Playwright", {})]
             pogingen = [("de browser van --browser", dict(executable_path=browser))] if browser else \
-                [("Edge", dict(channel="msedge")), ("Chrome", dict(channel="chrome")),
-                 ("de Chromium van Playwright", {})]
-            b = None
-            for naam, opties in pogingen:
-                try:
-                    b = p.chromium.launch(**opties)
-                    break
-                except Exception as exc:  # noqa: BLE001 - try the next browser
-                    # Playwright's message says why: not installed, or what the browser
-                    # wrote when it stopped (a policy, a timeout); its call log is long.
-                    redenen.append((naam, "\n".join(str(exc).strip().splitlines()[:12])))
+                [("Edge", dict(channel="msedge")), ("Chrome", dict(channel="chrome"))] + eigen
+            b = start_browser(p, pogingen, redenen)
+            if b is None and not browser and installeer_chromium():
+                b = start_browser(p, eigen, redenen)
             if b is not None:
                 print_met_playwright(b, taken)
                 return
     log.info("Afdrukken met Edge of Chrome zelf, niet via Playwright (%s)",
              "; ".join(f"{naam}: {reden.splitlines()[0]}" for naam, reden in redenen))
     print_zelf(taken, browser, redenen)
+
+
+def start_browser(p: Any, pogingen: list[tuple[str, dict]], redenen: list[tuple[str, str]]) -> Any:
+    """The first of *pogingen* that Playwright *p* starts, or None; why each did not, into *redenen*."""
+    for naam, opties in pogingen:
+        try:
+            return p.chromium.launch(**opties)
+        except Exception as exc:  # noqa: BLE001 - try the next browser
+            # Playwright's message says why: not installed, or what the browser
+            # wrote when it stopped (a policy, a timeout); its call log is long.
+            redenen.append((naam, "\n".join(str(exc).strip().splitlines()[:12])))
+    return None
+
+
+def installeer_chromium() -> bool:
+    """Install Playwright's own Chromium; True when ``playwright install`` succeeded.
+
+    A browser is no pip requirement: the package brings only the driver, and
+    ``playwright install`` fetches the browser into the user's profile
+    (%LOCALAPPDATA%\\ms-playwright on Windows), once per machine; when it is
+    there already, the command does nothing.  Edge and Chrome fall under the
+    organisation's policies, which can forbid what Playwright and printing
+    need; this Chromium does not.  Its progress goes to the console.
+    """
+    log.info("De Chromium van Playwright installeren (eenmalig, ongeveer 130 MB) ...")
+    for doel in ("chromium-headless-shell", "chromium"):  # the shell's own name since Playwright 1.49
+        try:
+            uitslag = subprocess.run([sys.executable, "-m", "playwright", "install", doel], timeout=1800)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("De Chromium van Playwright is niet geïnstalleerd: %s", exc)
+            return False
+        if uitslag.returncode == 0:
+            return True
+    log.warning("De Chromium van Playwright is niet geïnstalleerd (exitcode %d, zie hierboven)",
+                uitslag.returncode)
+    return False
 
 
 def print_met_playwright(b: Any, taken: list[tuple[str, date, str]]) -> None:
