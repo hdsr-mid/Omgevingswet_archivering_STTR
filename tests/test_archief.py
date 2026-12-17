@@ -775,12 +775,29 @@ class BijlagenOpslaan(unittest.TestCase):
             self.a.bijlagen()
 
 
+class Proces:
+    """A stand-in for the browser's process: it ends with *code*, or hangs until it is killed."""
+
+    def __init__(self, code, hangt=False):
+        self.returncode, self.hangt, self.gedood = code, hangt, False
+
+    def wait(self, timeout=None):
+        if self.hangt and not self.gedood:
+            raise subprocess.TimeoutExpired("browser", timeout)
+        return self.returncode
+
+    def kill(self):
+        self.gedood = True
+
+
 class RegelingAfdrukken(unittest.TestCase):
     """The whole regeling as PDF: with Playwright, or else with Edge or Chrome itself."""
 
     URL = "https://voorbeeld.nl/CVDR1/5"
-    PAGINA = ("<html><head><title>t</title><link href=\"/css/print.css\"></head><body>"
-              "<p>Geldend van <b>24-07-2025</b> t/m 03-11-2025</p><script>var x = '<p>';</script></body></html>")
+    PAGINA = ("<html><head><title>Verordening |\n Lokale  regelgeving</title><link href=\"/css/print.css\">"
+              "</head><body><p>Geldend van <b>24-07-2025</b> t/m 03-11-2025</p>"
+              "<script>var x = '<p>';</script></body></html>")
+    PDF = b"%PDF-1.4\n1 0 obj <</Title (Verordening | Lokale regelgeving)>> endobj"
 
     def setUp(self):
         self.map = tempfile.TemporaryDirectory()
@@ -788,15 +805,20 @@ class RegelingAfdrukken(unittest.TestCase):
         self.pad = os.path.join(self.map.name, "Definitief", "r.pdf")
         self.taak = (self.URL, date(2025, 7, 24), self.pad)
 
-    def draai(self, browsers, druk=None, pagina=PAGINA):
-        """print_pdfs without Playwright, with *browsers* on disk; *druk* stands in for subprocess.run."""
+    def draai(self, browsers, start=None, pagina=PAGINA):
+        """print_pdfs without Playwright, with *browsers* on disk; *start* stands in for subprocess.Popen."""
         with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), \
                 mock.patch.object(archief, "browserbestanden", return_value=browsers), \
                 mock.patch.object(archief, "haal", return_value=pagina.encode()), \
-                mock.patch.object(archief.subprocess, "run", side_effect=druk or self.fail), \
+                mock.patch.object(archief.subprocess, "Popen", side_effect=start or self.fail), \
                 self.assertLogs("rtr.archief", "INFO") as logs:
             archief.print_pdfs([self.taak], None)
         return "\n".join(logs.output)
+
+    @staticmethod
+    def doel(opdracht):
+        [pdf] = [a.split("=", 1)[1] for a in opdracht if a.startswith("--print-to-pdf=")]
+        return pdf
 
     def test_waarom_geen_browser(self):
         redenen = {"msedge": "BrowserType.launch: Target page, context or browser has been closed\n"
@@ -825,14 +847,13 @@ class RegelingAfdrukken(unittest.TestCase):
     def test_zelf_afgedrukt(self):
         gezien = []
 
-        def druk(opdracht, **_):
-            exe = opdracht[0]
-            gezien.append(exe)
-            if exe == "edge":  # this one is blocked; the next is tried
-                return subprocess.CompletedProcess(opdracht, 1, b"", b"[0101/1:ERROR] blocked by policy\n")
+        def start(opdracht, stdout, stderr):
+            gezien.append(opdracht[0])
+            if opdracht[0] == "edge":  # this one is blocked; the next is tried
+                stdout.write(b"[0101/1:ERROR] blocked by policy\n")
+                return Proces(1)
             self.assertIn("--headless", opdracht)
             self.assertIn("--no-pdf-header-footer", opdracht)
-            [doel] = [a.split("=", 1)[1] for a in opdracht if a.startswith("--print-to-pdf=")]
             with open(urllib.request.url2pathname(urllib.parse.urlparse(opdracht[-1]).path), encoding="utf-8") as f:
                 bron = f.read()
             self.assertIn(f'<head><base href="{self.URL}"><title>', bron)
@@ -840,23 +861,49 @@ class RegelingAfdrukken(unittest.TestCase):
             self.assertIn(f"{self.URL} (afgedrukt ", bron)
             self.assertIn('counter(page) " van " counter(pages)', bron)
             self.assertLess(bron.index("@page"), bron.index("</head>"))
-            with open(doel, "wb") as f:
-                f.write(b"%PDF-1.4 proef")
-            return subprocess.CompletedProcess(opdracht, 0, b"", b"")
+            with open(self.doel(opdracht), "wb") as f:
+                f.write(self.PDF)
+            return Proces(0)
 
-        uit = self.draai(["edge", "chrome"], druk)
+        uit = self.draai(["edge", "chrome"], start)
         self.assertEqual(gezien, ["edge", "chrome"])
         with open(self.pad, "rb") as f:
-            self.assertEqual(f.read(), b"%PDF-1.4 proef")
+            self.assertEqual(f.read(), self.PDF)
         self.assertIn("Playwright: niet geïnstalleerd", uit)
         self.assertIn("edge drukte https://voorbeeld.nl/CVDR1/5 niet af: exitcode 1: [0101/1:ERROR] blocked", uit)
         self.assertIn("Regeling afgedrukt met chrome: r.pdf", uit)
         self.assertEqual(os.listdir(os.path.dirname(self.pad)), ["r.pdf"])
 
+    def test_zelf_een_foutpagina(self):
+        def start(opdracht, stdout, stderr):
+            with open(self.doel(opdracht), "wb") as f:
+                f.write(b"%PDF-1.4\n<</Title (regeling.html)>>")
+            return Proces(0)
+
+        uit = self.draai(["edge"], start)
+        self.assertFalse(os.path.exists(self.pad))
+        self.assertIn("andere pagina af ('regeling.html', niet 'Verordening | Lokale regelgeving')", uit)
+        self.assertIn("De hele regeling is niet afgedrukt", uit)
+
+    def test_zelf_hangt(self):
+        proces = Proces(None, hangt=True)
+        with mock.patch.object(archief, "AFDRUKKEN_MINUTEN", 2):
+            uit = self.draai(["edge"], lambda opdracht, stdout, stderr: proces)
+        self.assertTrue(proces.gedood)
+        self.assertIn("edge drukt nog af (2 min)", uit)
+        self.assertIn("edge drukte https://voorbeeld.nl/CVDR1/5 niet af: na 2 minuten afgebroken", uit)
+        self.assertFalse(os.path.exists(self.pad))
+
     def test_zelf_andere_toestand(self):
         with self.assertRaisesRegex(RuntimeError, "toont niet 'Geldend van 24-07-2025'"):
             self.draai(["chrome"], pagina=self.PAGINA.replace("24-07-2025", "04-11-2025"))
         self.assertFalse(os.path.exists(self.pad))
+
+    def test_pdf_titels(self):
+        self.assertEqual(archief.pdf_titels(
+            b"<</Title (Wet \\(2024\\) \\351\\\\x)>> <</Title <FEFF00E90020 0041>>> <</Title <4142>>>"),
+            ["Wet (2024) é\\x", "é A", "AB"])
+        self.assertEqual(archief.pdf_titels(b"%PDF-1.4 zonder titel"), [])
 
 
 class AlleenInhoud(unittest.TestCase):
