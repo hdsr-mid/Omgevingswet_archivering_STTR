@@ -12,3 +12,4 @@ __pycache__/
 
 # Python environment made by Archief-HDSR.bat
 /.venv/
+data/archief_CVDR707248.json
