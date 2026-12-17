@@ -145,6 +145,7 @@ archief/
 | 1 | het archief mist versies van toepasbare regels (of een onverwachte fout) | bestuursorgaan niet gevonden, RTR onbereikbaar, of geen enkele activiteit gelukt |
 | 2 | JSON-bestand of opties onbruikbaar: geen geldige JSON, een veld ontbreekt, een datum of blad klopt niet, geen CVDR-nummer, geen activiteitenboom bij het OIN | opties onbruikbaar |
 | 3 | het Rijk: een publicatie in de Staatscourant of het Staatsblad (`stcrt-`, `stb-`), een regeling uit het BWB, het OIN van BZK of een rijksactiviteit (`nl.imow-mnre…`) | het OIN van BZK of een rijksactiviteit |
+| 4 | deze machine vertrouwt de certificaatketen van een server niet, ook niet nadat Windows hem controleerde | – |
 
 ## Tests
 

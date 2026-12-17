@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `data/archief_CVDR707248.json`: kennisgeving wsb-2025-12605 (inspraak op de ontwerp-wijziging van de werkingsgebieden) bij het besluit van 15-07-2025
 - Archief: één volledige vastlegging per besluit (`rtr_peildata` met meer dan één datum is een fout in het JSON-bestand); wat daarna inging, krijgt een map `<datum>_gewijzigd` tot het volgende besluit in werking treedt. Versies die in de 7 dagen vóór de vastlegging kwamen en weer gingen (de aanloop) worden niet opgenomen; `README.md` van het archief noemt ze apart, en ze tellen niet als ontbrekend
 - `data/archief_CVDR707248.json`: één peildatum per besluit (15-01-2024, 01-08-2025 en 28-05-2026 blijven)
+- Archief: exitcode 4 als deze machine de certificaatketen van een server niet vertrouwt, met wat je eraan kunt doen in plaats van een traceback
+
+### Fixed
+- Windows: een root-certificaat dat Windows tijdens een run ophaalt, werkt nu in dezelfde run. Een SSL-context leest de vertrouwde roots één keer in, en urllib houdt de zijne vast, dus de nieuwe poging faalde en pas de volgende run kwam erdoor. Alle verbindingen delen nu één context, en die leest de Windows-certificaten opnieuw in voor de nieuwe poging
 
 ## [2.0.0] - 2026-11-17
 

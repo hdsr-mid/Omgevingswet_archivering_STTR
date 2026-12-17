@@ -300,7 +300,7 @@ def haal_met_url(url: str, *, timeout: float = 300, pogingen: int = 3) -> tuple[
     verzoek = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     for poging in range(1, pogingen + 1):
         try:
-            with vertrouwen.open_url(urllib.request.urlopen, verzoek, url, timeout) as r:
+            with vertrouwen.open_url(vertrouwen.opener().open, verzoek, url, timeout) as r:
                 return r.read(), r.geturl()
         except urllib.error.HTTPError as exc:
             if 400 <= exc.code < 500:
@@ -310,7 +310,7 @@ def haal_met_url(url: str, *, timeout: float = 300, pogingen: int = 3) -> tuple[
             fout = exc
         log.warning("%s mislukt (poging %d/%d): %s", url, poging, pogingen, fout)
         time.sleep(2 ** poging)
-    raise RuntimeError(f"{url} niet opgehaald: {fout}")
+    raise RuntimeError(f"{url} niet opgehaald: {fout}{vertrouwen.uitleg(fout)}") from fout
 
 
 def lees_metadata(inhoud: bytes) -> dict[str, list[str]]:
@@ -1428,6 +1428,11 @@ def main(argv=None) -> int:
     except catalogus.RijkNietOndersteund as exc:
         log.error("%s", exc)
         return 3
+    except Exception as exc:
+        if not vertrouwen.oorzaak_onbekende_root(exc):
+            raise
+        log.error("%s", exc)
+        return 4
 
 
 def zoek_nieuw(pad: str, vandaag: date) -> bool:

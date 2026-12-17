@@ -62,7 +62,7 @@ class RtrClient:
         self._interval = 1.0 / rate
         self.timeout = timeout
         self.retries = retries
-        self._opener = opener or urllib.request.build_opener()
+        self._opener = opener or vertrouwen.opener()
         self._next_allowed = 0.0
         self.requests_made = 0
 

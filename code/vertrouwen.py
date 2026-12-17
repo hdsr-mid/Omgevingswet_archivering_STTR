@@ -20,8 +20,15 @@ Microsoft trusts it, then try once more.  Nothing here lowers verification.
 A root Windows does not trust stays untrusted, the retry fails as the first
 attempt did, and the error then says what to do (:func:`uitleg`).
 
-Standard library only.  Ported unchanged from Knowledgebase-CLI
-(``sttr/vertrouwen.py``, branch dev-v8-STTR-route2).
+The retry has to see the new root.  An SSL context reads the trusted roots
+once, when it is made, and urllib makes one per opener and keeps it.  So in
+the archive run of 2026-12-17 Windows fetched the root, the retry in the
+same process still failed, and only the next run got through.  Every
+connection therefore uses one shared context (:func:`context`, through
+:func:`opener`), and the roots are read into it again before the retry.
+
+Standard library only.  Ported from Knowledgebase-CLI
+(``sttr/vertrouwen.py``, branch dev-v8-STTR-route2); the shared context is new.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Callable
 
 log = logging.getLogger("rtr.vertrouwen")
@@ -52,12 +60,44 @@ _VEILIGE_HOST = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
 # fetched the first time will not be fetched by asking again.
 _gevraagd: set[str] = set()
 
+_context: ssl.SSLContext | None = None
+_opener: urllib.request.OpenerDirector | None = None
+
+
+def context() -> ssl.SSLContext:
+    """The SSL context every HTTPS connection of this process verifies with."""
+    global _context
+    if _context is None:
+        _context = ssl.create_default_context()
+        _context.set_alpn_protocols(["http/1.1"])  # as urllib's own context
+    return _context
+
+
+def opener() -> urllib.request.OpenerDirector:
+    """The opener of this process; its HTTPS connections use :func:`context`."""
+    global _opener
+    if _opener is None:
+        _opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context()))
+    return _opener
+
 
 def onbekende_root(fout: BaseException) -> bool:
     """Did *fout* fail on a root certificate this machine does not hold?"""
     reden = getattr(fout, "reason", fout)
     return (isinstance(reden, ssl.SSLCertVerificationError)
             and reden.verify_code in _ONBEKENDE_ROOT)
+
+
+def oorzaak_onbekende_root(fout: BaseException | None) -> bool:
+    """Did *fout*, or an error it was raised from, fail on such a root?"""
+    gezien: set[int] = set()
+    while fout is not None and id(fout) not in gezien:
+        if onbekende_root(fout):
+            return True
+        gezien.add(id(fout))
+        fout = fout.__cause__ or fout.__context__
+    return False
 
 
 def laat_windows_controleren(url: str, *, timeout: float = 60.0) -> bool:
@@ -102,14 +142,17 @@ def open_url(openen: Callable[..., Any], verzoek: Any, url: str,
              timeout: float) -> Any:
     """``openen(verzoek, timeout=…)``, once more if Windows fetched the root.
 
-    *openen* is ``urllib.request.urlopen`` or an opener's ``open``; *url* is
-    the address *verzoek* asks for, whose host Windows is asked to open.
+    *openen* is ``opener().open``, or an ``open`` whose connections use
+    :func:`context`: before the retry the roots are read into that context
+    again, which is where Windows put the new one.  *url* is the address
+    *verzoek* asks for, whose host Windows is asked to open.
     """
     try:
         return openen(verzoek, timeout=timeout)
     except urllib.error.URLError as fout:
         if not onbekende_root(fout) or not laat_windows_controleren(url):
             raise
+    context().load_default_certs()
     return openen(verzoek, timeout=timeout)
 
 

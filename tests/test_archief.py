@@ -9,11 +9,14 @@ import io
 import json
 import logging
 import os
+import ssl
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import date
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "code"))
 
@@ -199,6 +202,23 @@ class Exitcodes(unittest.TestCase):
         with self.assertRaises(SystemExit) as fout, stil():  # argparse: an unusable option is 2 too
             archief.main(["x.json", "--tot", "18-11-2026"])
         self.assertEqual(fout.exception.code, 2)
+
+    def test_onbekende_root_geeft_4(self):
+        reden = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        reden.verify_code = 19  # self-signed certificate in certificate chain
+
+        def draai(args, stappen):
+            return archief.haal("https://repository.voorbeeld.nl/metadata.xml")
+
+        with mock.patch.object(archief, "draai", draai), \
+                mock.patch.object(archief.vertrouwen, "open_url", side_effect=urllib.error.URLError(reden)), \
+                mock.patch.object(archief.time, "sleep"), \
+                self.assertLogs("rtr.archief", "ERROR") as logs:
+            self.assertEqual(self.draai(self.goed()), 4)
+        self.assertIn("vertrouwt de root van de certificaatketen niet", logs.output[-1])
+        with mock.patch.object(archief, "draai", side_effect=ValueError("fout")), \
+                self.assertRaises(ValueError):  # any other error still ends in a traceback
+            self.draai(self.goed())
 
 
 class Roots(unittest.TestCase):
