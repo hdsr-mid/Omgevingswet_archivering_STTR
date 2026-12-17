@@ -9,3 +9,6 @@ __pycache__/
 
 # Archive output (see code/archief.py)
 /archief/
+
+# Python environment made by Archief-HDSR.bat
+/.venv/

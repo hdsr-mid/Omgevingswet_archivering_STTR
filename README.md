@@ -100,6 +100,8 @@ python code/archief.py --rate 4
 
 Zonder JSON-bestand gebruikt de tool `data/archief_CVDR707248.json`; voor een andere regeling geef je het pad mee (`python code/archief.py data/archief_CVDR….json`).
 
+**Op Windows:** dubbelklik `Archief-HDSR.bat`. Dat zoekt Python, installeert `xlsxwriter` en Playwright zo nodig in `.venv` en draait het hele archief voor de Waterschapsverordening van HDSR (alle stappen, `--rate 4`). Opties achter de bestandsnaam gaan naar `archief.py`, bijvoorbeeld `Archief-HDSR.bat --stappen zoeken,publicaties`. Kent Windows het root-certificaat van een server nog niet, dan laat de tool Windows het ophalen en gaat in dezelfde run verder (`code/vertrouwen.py`). Lukt dat niet, dan eindigt de run met exitcode 4; het bestand start dan een nieuwe run, tot drie keer, en zegt daarna wat je kunt doen.
+
 Per definitief besluit één map, genoemd naar de besluitdatum:
 
 ```
@@ -174,6 +176,7 @@ python -m unittest discover -s tests
 │   └── xlsx_example.PNG
 ├── log/                 # Gegenereerde output (niet in git)
 ├── archief/             # Archief per besluit (niet in git)
+├── Archief-HDSR.bat     # Windows: het hele archief van HDSR met één dubbelklik
 ├── requirements.txt
 ├── requirements-archief.txt  # Playwright, voor de PDF van de hele regeling
 └── README.md
