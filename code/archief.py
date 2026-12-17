@@ -1405,13 +1405,17 @@ def print_zelf(taken: list[tuple[str, date, str]], browser: str | None,
     for url, vanaf, pad in taken:
         if not browsers:
             break
+        log.info("%s ophalen om af te drukken", url)
         pagina = haal(url).decode("utf-8", "replace")
         verwacht = f"Geldend van {vanaf:%d-%m-%Y}"
         if verwacht not in zichtbare_tekst(pagina):
             raise RuntimeError(f"{url} toont niet '{verwacht}'; niets geschreven")
+        titel = re.search(r"<title\b[^>]*>(.*?)</title\s*>", pagina, re.S | re.I)
+        titel = " ".join(html.unescape(titel.group(1)).split()) if titel else None
         bron = met_afdrukopmaak(pagina, url, f"{url} (afgedrukt {vandaag})")
         while browsers:
-            fout = druk_af(browsers[0], bron, pad)
+            log.info("Afdrukken met %s: %s", os.path.basename(browsers[0]), os.path.basename(pad))
+            fout = druk_af(browsers[0], bron, pad, titel)
             if fout is None:
                 log.info("Regeling afgedrukt met %s: %s (%.1f MB)", os.path.basename(browsers[0]),
                          os.path.basename(pad), os.path.getsize(pad) / 1e6)
@@ -1470,34 +1474,84 @@ def met_afdrukopmaak(pagina: str, url: str, voet: str) -> str:
             + pagina[kop.end():eind.start()] + opmaak + pagina[eind.start():])
 
 
-def druk_af(exe: str, bron: str, pad: str) -> str | None:
+# The longest a browser may take to print one toestand; HDSR's 700 pages take 1-2 minutes.
+AFDRUKKEN_MINUTEN = 15
+
+
+def druk_af(exe: str, bron: str, pad: str, titel: str | None) -> str | None:
     """Print the HTML *bron* to *pad* with the browser *exe*: None, or why not.
 
     The browser gets an empty profile of its own.  ``--disable-web-security``
-    lets the page, opened from a file, use the site's fonts.
+    lets the page, opened from a file, use the site's fonts.  The browser
+    writes the page's title into the PDF: one that is not *titel* is a page
+    the browser showed instead, such as a file blocked by a policy, and is
+    not kept.
     """
     tijdelijk = tempfile.mkdtemp(prefix="regeling-")
     try:
-        pagina, pdf = os.path.join(tijdelijk, "regeling.html"), os.path.join(tijdelijk, "regeling.pdf")
+        pagina, pdf, uitvoer = (os.path.join(tijdelijk, naam)
+                                for naam in ("regeling.html", "regeling.pdf", "browser.log"))
         with open(pagina, "w", encoding="utf-8") as f:
             f.write(bron)
         opdracht = [exe, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                     f"--user-data-dir={os.path.join(tijdelijk, 'profiel')}", "--disable-web-security",
                     "--no-pdf-header-footer", "--print-to-pdf-no-header",  # its name since and before 2023
                     f"--print-to-pdf={pdf}", pathlib.Path(pagina).as_uri()]
-        try:
-            uit = subprocess.run(opdracht, capture_output=True, timeout=1800)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return str(exc)
+        # The browser writes to a file, not a pipe: on Windows a helper process it
+        # leaves running keeps a pipe open, and reading it to the end never ends.
+        with open(uitvoer, "wb") as f:
+            try:
+                proces = subprocess.Popen(opdracht, stdout=f, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                return str(exc)
+            for minuut in range(1, AFDRUKKEN_MINUTEN + 1):
+                try:
+                    proces.wait(timeout=60)
+                    break
+                except subprocess.TimeoutExpired:
+                    log.info("%s drukt nog af (%d min)", os.path.basename(exe), minuut)
+            else:
+                proces.kill()
+                proces.wait()
+                return f"na {AFDRUKKEN_MINUTEN} minuten afgebroken"
         if not Archief._is_pdf(pdf):
-            regels = uit.stderr.decode("utf-8", "replace").strip().splitlines()
-            return f"exitcode {uit.returncode}" + (": " + " | ".join(regels[-5:]) if regels else "")
+            with open(uitvoer, "rb") as f:
+                regels = f.read().decode("utf-8", "replace").strip().splitlines()
+            return f"exitcode {proces.returncode}" + (": " + " | ".join(regels[-5:]) if regels else "")
+        with open(pdf, "rb") as f:
+            gedrukt = [" ".join(t.split()) for t in pdf_titels(f.read())]
+        if titel and gedrukt and titel not in gedrukt:
+            return (f"de browser drukte een andere pagina af ('{gedrukt[0]}', niet '{titel}'); "
+                    "blokkeert een beleid het openen van bestanden (file://)?")
         os.makedirs(os.path.dirname(pad), exist_ok=True)
         shutil.copyfile(pdf, pad + ".tmp")
         os.replace(pad + ".tmp", pad)
         return None
     finally:
         shutil.rmtree(tijdelijk, ignore_errors=True)
+
+
+def pdf_titels(inhoud: bytes) -> list[str]:
+    """Every /Title in a PDF: its document information's, and any bookmark's.
+
+    A literal string (with its backslash escapes) in PDFDocEncoding, or a hex
+    string, in UTF-16 when it starts with a byte order mark: as Chromium
+    writes them.
+    """
+    tekens = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
+    uit = []
+    for m in re.finditer(rb"/Title\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>)", inhoud, re.S):
+        waarde = m.group(1)
+        if waarde.startswith(b"<"):
+            cijfers = re.sub(rb"\s", b"", waarde[1:-1])
+            ruw = bytes.fromhex((cijfers + b"0" * (len(cijfers) % 2)).decode("ascii"))
+        else:
+            ruw = re.sub(rb"\\([0-7]{1,3}|.)", lambda e: bytes([int(e.group(1), 8) & 0xFF])
+                         if e.group(1)[:1].isdigit() else tekens.get(e.group(1), e.group(1)),
+                         waarde[1:-1], flags=re.S)
+        uit.append(ruw[2:].decode("utf-16-be", "replace") if ruw.startswith(b"\xfe\xff")
+                   else ruw.decode("latin-1"))
+    return uit
 
 
 # ── command line ─────────────────────────────────────────────────────
